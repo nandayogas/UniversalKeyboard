@@ -69,6 +69,8 @@ class UniversalImeService : InputMethodService(), LifecycleOwner, ViewModelStore
     val statusState = mutableStateOf<String?>(null)
     val pasteProgress = MutableStateFlow<Float?>(null)
     val sensitiveField = mutableStateOf(false)
+    /** Bumped only when modifier visual state changes, never per keystroke. */
+    val modifierVersion = mutableStateOf(0)
 
     enum class Panel { NONE, CLIPBOARD, MACROS }
 
@@ -85,8 +87,9 @@ class UniversalImeService : InputMethodService(), LifecycleOwner, ViewModelStore
         settingsStore = SettingsStore(this)
         scope.launch {
             settingsStore.settings.collect { s ->
+                if (s == settingsState.value) return@collect
                 settingsState.value = s
-                if (panelState.value == Panel.NONE) modeState.value = s.mode
+                if (panelState.value == Panel.NONE && modeState.value != s.mode) modeState.value = s.mode
             }
         }
         registerClipboardCapture()
@@ -121,7 +124,7 @@ class UniversalImeService : InputMethodService(), LifecycleOwner, ViewModelStore
         lifecycleRegistry.currentState = Lifecycle.State.RESUMED
         sensitiveField.value = isSensitive(info)
         panelState.value = Panel.NONE
-        modifiers.reset()
+        modifiers.reset(); modifierVersion.value++
         if (sensitiveField.value) {
             statusState.value = "Kolom sensitif: riwayat clipboard dinonaktifkan"
         }
@@ -180,7 +183,7 @@ class UniversalImeService : InputMethodService(), LifecycleOwner, ViewModelStore
     fun onKey(action: KeyAction) {
         try {
             when (action) {
-                is KeyAction.ModifierKey -> modifiers.tap(action.modifier)
+                is KeyAction.ModifierKey -> { modifiers.tap(action.modifier); modifierVersion.value++ }
                 is KeyAction.Text -> handleText(action.value)
                 is KeyAction.Special -> handleSpecial(action.key)
                 is KeyAction.Shortcut -> handleShortcutCombo(action.combo)
@@ -199,6 +202,14 @@ class UniversalImeService : InputMethodService(), LifecycleOwner, ViewModelStore
         }
     }
 
+    private fun consumeOneShots() {
+        val had = Modifier.entries.any {
+            modifiers.state(it) == id.universal.keyboard.core.ModifierState.ONE_SHOT
+        }
+        modifiers.consumeOneShots()
+        if (had) modifierVersion.value++
+    }
+
     private fun ic(): InputConnection? = currentInputConnection
 
     private fun handleText(text: String) {
@@ -207,13 +218,13 @@ class UniversalImeService : InputMethodService(), LifecycleOwner, ViewModelStore
         val shift = modifiers.isActive(Modifier.SHIFT) || modifiers.isActive(Modifier.CAPS)
         if ((ctrl || alt) && text.length == 1 && text[0].isLetter()) {
             executePlan(ShortcutEngine.planForLetter(text[0], ctrl, alt, shift))
-            modifiers.consumeOneShots()
+            consumeOneShots()
             return
         }
         val out = if (shift && text.length == 1) text.uppercase() else text
         val ok = ic()?.commitText(out, 1) ?: false
         if (!ok) statusState.value = "Aplikasi menolak input"
-        modifiers.consumeOneShots()
+        consumeOneShots()
     }
 
     private fun handleSpecial(key: SpecialKey) {
@@ -222,9 +233,21 @@ class UniversalImeService : InputMethodService(), LifecycleOwner, ViewModelStore
         val shift = modifiers.isActive(Modifier.SHIFT)
         when (key) {
             SpecialKey.BACKSPACE -> {
-                val selected = ic()?.getSelectedText(0)
-                if (!selected.isNullOrEmpty()) ic()?.commitText("", 1)
-                else sendKey(KeyEvent.KEYCODE_DEL, ShortcutEngine.metaState(ctrl, alt, shift))
+                // deleteSurroundingText is the reliable soft-keyboard path;
+                // KEYCODE_DEL events are ignored by many apps. It also
+                // clears a selection. Ctrl+Backspace = delete word before.
+                val conn = ic()
+                val done = when {
+                    conn == null -> false
+                    ctrl -> deleteWordBefore(conn)
+                    else -> conn.deleteSurroundingText(1, 0)
+                }
+                if (!done) sendKey(KeyEvent.KEYCODE_DEL, ShortcutEngine.metaState(ctrl, alt, shift))
+            }
+            SpecialKey.DELETE -> {
+                val conn = ic()
+                val done = conn?.deleteSurroundingText(0, 1) ?: false
+                if (!done) sendKey(KeyEvent.KEYCODE_FORWARD_DEL, ShortcutEngine.metaState(ctrl, alt, shift))
             }
             SpecialKey.SPACE -> {
                 if (ctrl || alt) sendKey(KeyEvent.KEYCODE_SPACE, ShortcutEngine.metaState(ctrl, alt, shift))
@@ -241,7 +264,17 @@ class UniversalImeService : InputMethodService(), LifecycleOwner, ViewModelStore
             }
             else -> executePlan(ShortcutEngine.planForSpecial(key, ctrl, alt, shift))
         }
-        modifiers.consumeOneShots()
+        consumeOneShots()
+    }
+
+    private fun deleteWordBefore(conn: InputConnection): Boolean {
+        val before = conn.getTextBeforeCursor(64, 0)?.toString() ?: return false
+        if (before.isEmpty()) return false
+        var i = before.length
+        while (i > 0 && before[i - 1].isWhitespace()) i--
+        while (i > 0 && !before[i - 1].isWhitespace()) i--
+        val count = before.length - i
+        return count > 0 && conn.deleteSurroundingText(count, 0)
     }
 
     private fun handleShortcutCombo(combo: String) {

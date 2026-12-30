@@ -5,6 +5,7 @@ import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,7 +43,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -65,10 +65,12 @@ import id.universal.keyboard.core.KeyboardMode
 import id.universal.keyboard.core.Layouts
 import id.universal.keyboard.core.Modifier as KbModifier
 import id.universal.keyboard.core.ModifierState
+import id.universal.keyboard.core.SpecialKey
 import id.universal.keyboard.core.TextIntegrity
 import id.universal.keyboard.data.KeyboardTheme
 import id.universal.keyboard.data.ToolbarPosition
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -85,13 +87,15 @@ fun KeyboardScreen(service: UniversalImeService) {
     val panel = service.panelState.value
     val status = service.statusState.value
     val progress by service.pasteProgress.collectAsState()
-    var tick by remember { mutableIntStateOf(0) }
+    val modVersion = service.modifierVersion.value
 
-    val accent = Color(settings.accentArgb)
-    val palette = when (settings.theme) {
+    val palette = remember(settings.theme, settings.accentArgb) {
+      val accent = Color(settings.accentArgb)
+      when (settings.theme) {
         KeyboardTheme.DARK -> Palette(Color(0xFF0B0F17), Color(0xFF1E293B), Color(0xFF111827), Color(0xFFF1F5F9), Color(0xFF94A3B8), accent)
         KeyboardTheme.LIGHT -> Palette(Color(0xFFF1F5F9), Color.White, Color(0xFFE2E8F0), Color(0xFF0F172A), Color(0xFF64748B), accent)
         KeyboardTheme.TRANSPARENT -> Palette(Color(0xCC0B0F17), Color(0xAA1E293B), Color(0x99111827), Color(0xFFF1F5F9), Color(0xFFCBD5E1), accent)
+      }
     }
 
     MaterialTheme(colorScheme = if (settings.theme == KeyboardTheme.LIGHT) lightColorScheme() else darkColorScheme()) {
@@ -112,7 +116,7 @@ fun KeyboardScreen(service: UniversalImeService) {
 
             Column(floatModifier.fillMaxWidth()) {
                 if (settings.toolbar == ToolbarPosition.TOP) {
-                    Toolbar(service, palette, mode) { tick++ }
+                    Toolbar(service, palette, mode, settings)
                 }
                 if (progress != null) {
                     LinearProgressIndicator(
@@ -139,21 +143,21 @@ fun KeyboardScreen(service: UniversalImeService) {
                         val shift = service.modifiers.isActive(KbModifier.SHIFT)
                         val caps = service.modifiers.isActive(KbModifier.CAPS)
                         val fn = service.modifiers.isActive(KbModifier.FN)
-                        val rows = when (mode) {
-                            KeyboardMode.STANDARD -> Layouts.standard(shift, caps)
-                            KeyboardMode.PC -> Layouts.pc(shift, caps, fn)
-                            KeyboardMode.PROGRAMMING -> Layouts.programming(shift, caps)
-                            KeyboardMode.PRODUCTIVITY -> Layouts.productivity()
+                        val rows = remember(mode, shift, caps, fn, modVersion) {
+                            when (mode) {
+                                KeyboardMode.STANDARD -> Layouts.standard(shift, caps)
+                                KeyboardMode.PC -> Layouts.pc(shift, caps, fn)
+                                KeyboardMode.PROGRAMMING -> Layouts.programming(shift, caps)
+                                KeyboardMode.PRODUCTIVITY -> Layouts.productivity()
+                            }
                         }
-                        // tick read to recompose after modifier taps
-                        @Suppress("UNUSED_EXPRESSION") tick
                         rows.forEach { row ->
                             Row(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(settings.keySpacingDp.dp),
                             ) {
                                 row.forEach { key ->
-                                    KeyButton(key, service, palette, Modifier.weight(key.weight)) { tick++ }
+                                    KeyButton(key, service, palette, settings, modVersion, Modifier.weight(key.weight))
                                 }
                             }
                             Spacer(Modifier.height(settings.keySpacingDp.dp))
@@ -161,7 +165,7 @@ fun KeyboardScreen(service: UniversalImeService) {
                     }
                 }
                 if (settings.toolbar == ToolbarPosition.BOTTOM) {
-                    Toolbar(service, palette, mode) { tick++ }
+                    Toolbar(service, palette, mode, settings)
                 }
             }
         }
@@ -173,9 +177,8 @@ private fun Toolbar(
     service: UniversalImeService,
     palette: Palette,
     mode: KeyboardMode,
-    onChanged: () -> Unit,
+    settings: id.universal.keyboard.data.KeyboardSettings,
 ) {
-    val settings by service.settingsState.collectAsState()
     Row(
         Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -204,7 +207,7 @@ private fun Toolbar(
                 Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (active) palette.accent else Color.Transparent)
-                    .clickable { service.setMode(m); onChanged() }
+                    .clickable { service.setMode(m) }
                     .padding(horizontal = 9.dp, vertical = 6.dp),
             ) {
                 Text(
@@ -216,10 +219,10 @@ private fun Toolbar(
         }
         Spacer(Modifier.weight(1f))
         ToolbarIcon(Icons.Filled.ContentPaste, "Clipboard", palette) {
-            service.onKey(KeyAction.OpenClipboard); onChanged()
+            service.onKey(KeyAction.OpenClipboard)
         }
         ToolbarIcon(Icons.Filled.Bolt, "Macro", palette) {
-            service.onKey(KeyAction.OpenMacros); onChanged()
+            service.onKey(KeyAction.OpenMacros)
         }
         ToolbarIcon(Icons.Filled.Keyboard, "Ganti keyboard", palette) { service.switchKeyboard() }
         ToolbarIcon(Icons.Filled.KeyboardHide, "Sembunyikan", palette) {
@@ -246,12 +249,21 @@ private fun KeyButton(
     key: KeyDef,
     service: UniversalImeService,
     palette: Palette,
+    settings: id.universal.keyboard.data.KeyboardSettings,
+    @Suppress("UNUSED_PARAMETER") modVersion: Int,
     modifier: Modifier,
-    onChanged: () -> Unit,
 ) {
-    val settings by service.settingsState.collectAsState()
     val view = LocalView.current
     val context = LocalContext.current
+    val audio = remember(context) {
+        context.getSystemService(android.content.Context.AUDIO_SERVICE) as? AudioManager
+    }
+    val repeatable = (key.action as? KeyAction.Special)?.key in setOf(
+        SpecialKey.BACKSPACE, SpecialKey.DELETE, SpecialKey.SPACE,
+        SpecialKey.ARROW_LEFT, SpecialKey.ARROW_RIGHT,
+        SpecialKey.ARROW_UP, SpecialKey.ARROW_DOWN,
+    )
+    val scope = rememberCoroutineScope()
     val modState = (key.action as? KeyAction.ModifierKey)?.let { service.modifiers.state(it.modifier) }
     val isSpecial = key.action !is KeyAction.Text
     val bg = when (modState) {
@@ -264,14 +276,25 @@ private fun KeyButton(
             .height((settings.keyHeightDp * settings.keyboardScale).dp)
             .clip(RoundedCornerShape(9.dp))
             .background(bg)
-            .clickable {
-                if (settings.haptic) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                if (settings.sound) {
-                    (context.getSystemService(android.content.Context.AUDIO_SERVICE) as? AudioManager)
-                        ?.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, 0.4f)
-                }
-                service.onKey(key.action)
-                onChanged()
+            .pointerInput(key.action, settings.haptic, settings.sound) {
+                detectTapGestures(onPress = {
+                    // Fire on press-down, not release: no ripple, no click delay.
+                    if (settings.haptic) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    if (settings.sound) audio?.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, 0.4f)
+                    service.onKey(key.action)
+                    if (repeatable) {
+                        val job = scope.launch {
+                            delay(400)
+                            while (true) {
+                                service.onKey(key.action)
+                                delay(50)
+                            }
+                        }
+                        try { tryAwaitRelease() } finally { job.cancel() }
+                    } else {
+                        tryAwaitRelease()
+                    }
+                })
             }
             .padding(horizontal = 2.dp),
         contentAlignment = Alignment.Center,
@@ -300,8 +323,10 @@ private fun ClipboardPanel(service: UniversalImeService, palette: Palette) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     val items by service.database().clipboard().recent(80).collectAsState(initial = emptyList())
-    val filtered = items.filter {
-        query.isBlank() || it.title.contains(query, true) || it.body.contains(query, true)
+    val filtered = remember(items, query) {
+        if (query.isBlank()) items else items.filter {
+            it.title.contains(query, true) || it.body.contains(query, true)
+        }
     }
     Column(Modifier.fillMaxWidth().heightIn(max = 340.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
